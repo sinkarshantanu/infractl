@@ -111,7 +111,7 @@ metadata:
   name: infractl-server
   namespace: infractl-system
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: infractl-server
