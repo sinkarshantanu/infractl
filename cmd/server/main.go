@@ -207,5 +207,6 @@ func main() {
 	mux.HandleFunc("DELETE /services/{name}", deleteService)
 
 	log.Println("InfraCTL API listening on :8080")
-	log.Fatal(http.ListenAndServe(":8080", mux))
+	registerMetrics(mux)
+	log.Fatal(http.ListenAndServe(":8080", instrument(mux)))
 }

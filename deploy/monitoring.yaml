@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: infractl-metrics
+  namespace: infractl-system
+  labels:
+    app: infractl-metrics
+spec:
+  selector:
+    app: infractl-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: infractl-server
+  namespace: infractl-system
+spec:
+  selector:
+    matchLabels:
+      app: infractl-metrics
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s

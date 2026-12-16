@@ -123,7 +123,7 @@ spec:
       serviceAccountName: infractl-server
       containers:
         - name: server
-          image: infractl-server:v1
+          image: infractl-server:v2
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
