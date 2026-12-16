@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
-	"sync"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Service struct {
@@ -20,10 +25,44 @@ type Service struct {
 }
 
 var (
-	mu       sync.Mutex
-	services = map[string]Service{}
-	nameRe   = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	db     *pgxpool.Pool
+	nameRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 )
+
+func initDB(ctx context.Context) {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		url = "postgres://postgres:infra@localhost:5432/infractl"
+	}
+	var err error
+	db, err = pgxpool.New(ctx, url)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err = db.Ping(ctx); err != nil {
+		log.Fatal("cannot reach database: ", err)
+	}
+	_, err = db.Exec(ctx, `CREATE TABLE IF NOT EXISTS services (
+		name TEXT PRIMARY KEY,
+		owner TEXT NOT NULL,
+		env TEXT NOT NULL,
+		namespace TEXT NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+	)`)
+	if err != nil {
+		log.Fatal("cannot create table: ", err)
+	}
+}
+
+func getService(ctx context.Context, name string) (Service, bool, error) {
+	var s Service
+	err := db.QueryRow(ctx, "SELECT name, owner, env, namespace FROM services WHERE name=$1", name).
+		Scan(&s.Name, &s.Owner, &s.Env, &s.Namespace)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s, false, nil
+	}
+	return s, err == nil, err
+}
 
 // runKubectl runs a kubectl command and returns its output.
 func runKubectl(stdin []byte, args ...string) ([]byte, error) {
@@ -40,7 +79,7 @@ func runKubectl(stdin []byte, args ...string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-// applyYAML generates YAML with a dry run, then applies it.
+// applyDryRun generates YAML with a dry run, then applies it.
 // "apply" is idempotent: running it twice causes no error or duplicate.
 func applyDryRun(args ...string) error {
 	yaml, err := runKubectl(nil, append(args, "--dry-run=client", "-o", "yaml")...)
@@ -80,17 +119,31 @@ func createService(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
-	mu.Lock()
-	services[req.Name] = req
-	mu.Unlock()
+	_, err := db.Exec(r.Context(), `INSERT INTO services (name, owner, env, namespace)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (name) DO UPDATE SET owner=EXCLUDED.owner, env=EXCLUDED.env, namespace=EXCLUDED.namespace`,
+		req.Name, req.Owner, req.Env, req.Namespace)
+	if err != nil {
+		writeError(w, 500, "database error: "+err.Error())
+		return
+	}
 	writeJSON(w, 201, req)
 }
 
 func listServices(w http.ResponseWriter, r *http.Request) {
-	mu.Lock()
-	defer mu.Unlock()
-	list := make([]Service, 0, len(services))
-	for _, s := range services {
+	rows, err := db.Query(r.Context(), "SELECT name, owner, env, namespace FROM services ORDER BY name")
+	if err != nil {
+		writeError(w, 500, "database error: "+err.Error())
+		return
+	}
+	defer rows.Close()
+	list := []Service{}
+	for rows.Next() {
+		var s Service
+		if err := rows.Scan(&s.Name, &s.Owner, &s.Env, &s.Namespace); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
 		list = append(list, s)
 	}
 	writeJSON(w, 200, list)
@@ -105,9 +158,11 @@ func deployService(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "a valid image is required")
 		return
 	}
-	mu.Lock()
-	svc, ok := services[name]
-	mu.Unlock()
+	svc, ok, err := getService(r.Context(), name)
+	if err != nil {
+		writeError(w, 500, "database error: "+err.Error())
+		return
+	}
 	if !ok {
 		writeError(w, 404, "service not found")
 		return
@@ -121,9 +176,11 @@ func deployService(w http.ResponseWriter, r *http.Request) {
 
 func deleteService(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	mu.Lock()
-	svc, ok := services[name]
-	mu.Unlock()
+	svc, ok, err := getService(r.Context(), name)
+	if err != nil {
+		writeError(w, 500, "database error: "+err.Error())
+		return
+	}
 	if !ok {
 		writeError(w, 404, "service not found")
 		return
@@ -132,13 +189,17 @@ func deleteService(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
-	mu.Lock()
-	delete(services, name)
-	mu.Unlock()
+	if _, err := db.Exec(r.Context(), "DELETE FROM services WHERE name=$1", name); err != nil {
+		writeError(w, 500, "database error: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]string{"status": "deleted", "name": name})
 }
 
 func main() {
+	initDB(context.Background())
+	defer db.Close()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /services", createService)
 	mux.HandleFunc("GET /services", listServices)
