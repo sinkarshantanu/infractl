@@ -197,6 +197,7 @@ func deleteService(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	defer initTracing()()
 	initDB(context.Background())
 	defer db.Close()
 
@@ -208,5 +209,5 @@ func main() {
 
 	log.Println("InfraCTL API listening on :8080")
 	registerMetrics(mux)
-	log.Fatal(http.ListenAndServe(":8080", instrument(mux)))
+	log.Fatal(http.ListenAndServe(":8080", withTracing(instrument(mux))))
 }
