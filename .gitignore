@@ -1,2 +1,4 @@
-infractl
-bin/
+/infractl
+/bin/
+terraform/.terraform/
+terraform/*.tfstate*
